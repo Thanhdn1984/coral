@@ -132,6 +132,7 @@ pub(crate) struct BackendCompileRequest<'a> {
     pub(crate) source_secrets: BTreeMap<String, String>,
     pub(crate) source_variables: BTreeMap<String, String>,
     pub(crate) request_authenticators: &'a HashMap<String, Arc<dyn RequestAuthenticator>>,
+    pub(crate) http_cache_registry: Option<Arc<crate::backends::http::cache::HttpCacheRegistry>>,
 }
 
 #[async_trait]

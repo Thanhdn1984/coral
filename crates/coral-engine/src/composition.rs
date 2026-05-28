@@ -8,6 +8,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion::datasource::TableProvider;
 use reqwest::header::{HeaderName, HeaderValue};
 
+use crate::backends::http::cache::HttpCacheRegistry;
 use crate::{CoreError, contracts::QuerySource};
 
 /// One source's table providers keyed by manifest table name.
@@ -22,6 +23,8 @@ pub struct EngineExtensions {
     pub query_result_observers: Vec<Arc<dyn QueryResultObserver>>,
     /// Request-time custom authenticators keyed by `auth.authenticator`.
     pub request_authenticators: HashMap<String, Arc<dyn RequestAuthenticator>>,
+    /// Caller-owned HTTP cache registry; `None` means per-runtime caches.
+    pub http_cache_registry: Option<Arc<HttpCacheRegistry>>,
 }
 
 /// Neutral policy decision for one source registration failure.

@@ -5,7 +5,8 @@
 //! params, body hash, hashed vary header values, and the declared TTL. Secret
 //! values are never included in keys, values, or trace events.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use moka::Expiry;
@@ -91,13 +92,88 @@ impl HttpResponseCache {
     }
 
     /// Return the cached entry for `key`, or `None` on miss or expiry.
+    #[cfg(test)]
     pub(crate) async fn get(&self, key: &str) -> Option<HttpCacheEntry> {
         self.inner.get(key).await
     }
 
     /// Insert `entry` under `key`.
+    #[cfg(test)]
     pub(crate) async fn put(&self, key: String, entry: HttpCacheEntry) {
         self.inner.insert(key, entry).await;
+    }
+
+    /// Single-flight get-or-fetch. Returns `(entry, is_fresh)` where
+    /// `is_fresh` is true when this caller's `init` ran (cache miss).
+    pub(crate) async fn try_get_or_insert_with<F, E>(
+        &self,
+        key: &str,
+        init: F,
+    ) -> Result<(HttpCacheEntry, bool), Arc<E>>
+    where
+        F: std::future::Future<Output = Result<HttpCacheEntry, E>>,
+        E: Send + Sync + 'static,
+    {
+        let entry = self
+            .inner
+            .entry_by_ref(key)
+            .or_try_insert_with(init)
+            .await?;
+        let is_fresh = entry.is_fresh();
+        Ok((entry.into_value(), is_fresh))
+    }
+}
+
+/// Per-source [`HttpResponseCache`] instances keyed by `(name, version)`.
+///
+/// Held by long-lived callers (e.g. `QueryManager`) so cache entries
+/// survive across the per-query runtime rebuild.
+pub struct HttpCacheRegistry {
+    entries: Mutex<HashMap<(String, String), HttpResponseCache>>,
+}
+
+impl std::fmt::Debug for HttpCacheRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.entries.lock().map_or(0, |g| g.len());
+        f.debug_struct("HttpCacheRegistry")
+            .field("entries", &len)
+            .finish()
+    }
+}
+
+impl HttpCacheRegistry {
+    /// Build an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get_or_create(
+        &self,
+        source_name: &str,
+        source_version: &str,
+    ) -> HttpResponseCache {
+        let mut guard = self
+            .entries
+            .lock()
+            .expect("HttpCacheRegistry mutex poisoned");
+        if let Some(existing) = guard.get(&(source_name.to_string(), source_version.to_string())) {
+            return existing.clone();
+        }
+        let cache = HttpResponseCache::new();
+        guard.insert(
+            (source_name.to_string(), source_version.to_string()),
+            cache.clone(),
+        );
+        cache
+    }
+}
+
+impl Default for HttpCacheRegistry {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

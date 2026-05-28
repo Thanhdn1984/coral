@@ -39,6 +39,59 @@ const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_HTTP_USER_AGENT: &str = concat!("coral/", env!("CARGO_PKG_VERSION"));
 static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Single-flight outcome carried as `Err` for non-cacheable fetches.
+/// `Clone` is required by moka; `Arc` keeps the inner error intact.
+#[derive(Clone)]
+enum FetchSkipped {
+    NoData,
+    NotCacheable {
+        payload: Value,
+        next_url: Option<String>,
+    },
+    NetworkError(Arc<DataFusionError>),
+}
+
+impl FetchSkipped {
+    fn network_error(err: DataFusionError) -> Self {
+        Self::NetworkError(Arc::new(err))
+    }
+
+    fn no_data() -> Self {
+        Self::NoData
+    }
+
+    fn not_cacheable(payload: Value, next_url: Option<String>) -> Self {
+        Self::NotCacheable { payload, next_url }
+    }
+}
+
+/// Fallback wrapper exposing the inner error via `Error::source()`.
+#[derive(Debug)]
+struct SharedDataFusionError(Arc<DataFusionError>);
+
+impl std::fmt::Display for SharedDataFusionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for SharedDataFusionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// moka keeps an internal `Arc` clone, so `try_unwrap` never succeeds;
+/// downcast-clone preserves the original variant for the common case.
+fn unwrap_network_error(err: Arc<DataFusionError>) -> DataFusionError {
+    if let DataFusionError::External(boxed) = &*err
+        && let Some(provider_err) = boxed.downcast_ref::<ProviderQueryError>()
+    {
+        return DataFusionError::External(Box::new(provider_err.clone()));
+    }
+    DataFusionError::External(Box::new(SharedDataFusionError(err)))
+}
+
 /// Executes manifest-driven HTTP requests for one registered source.
 #[derive(Clone)]
 pub(crate) struct HttpSourceClient {
@@ -134,6 +187,7 @@ impl HttpSourceClient {
         source_secrets: &BTreeMap<String, String>,
         source_variables: &BTreeMap<String, String>,
         request_authenticators: &HashMap<String, Arc<dyn RequestAuthenticator>>,
+        cache: Option<HttpResponseCache>,
     ) -> Result<Self> {
         let resolved_inputs =
             coral_spec::resolve_inputs(&manifest.declared_inputs, source_secrets, source_variables);
@@ -162,7 +216,7 @@ impl HttpSourceClient {
             request_authenticators: request_authenticators.clone(),
             rate_limit: manifest.rate_limit.clone(),
             resolved_inputs: Arc::new(resolved_inputs),
-            cache: HttpResponseCache::new(),
+            cache: cache.unwrap_or_else(HttpResponseCache::new),
         })
     }
 
@@ -317,76 +371,98 @@ impl HttpSourceClient {
 
             // Check the cache before issuing the outbound request.
             let page = if let Some((ref key, max_entry_bytes, ttl)) = cache_key {
-                if let Some(entry) = self.cache.get(key).await {
-                    tracing::trace!(
-                        source = %self.source_schema,
-                        table = %target.name(),
-                        "http cache hit"
-                    );
-                    Some((entry.payload, entry.next_url))
-                } else {
-                    tracing::trace!(
-                        source = %self.source_schema,
-                        table = %target.name(),
-                        "http cache miss"
-                    );
-                    let result = execute_request(
-                        &self.http,
-                        self.request_timeout,
-                        OutgoingHttpRequest {
-                            auth: &self.auth,
-                            request_headers: &self.request_headers,
-                            request_authenticators: &self.request_authenticators,
-                            table_headers: &active_request.headers,
-                            table_name: target.name(),
-                            method: active_request.method,
-                            base_url: &base_url,
-                            url: &url,
-                            query_pairs: &query_pairs,
-                            body: body.as_ref(),
-                            response_format: target.response().format,
-                            source_schema: &self.source_schema,
-                            rate_limit: &self.rate_limit,
-                            render_context,
-                            allow_404_empty: target.response().allow_404_empty,
-                            link_header_require_results: pagination.link_header_require_results,
-                        },
-                    )
-                    .await?;
-                    if let Some((ref payload, ref next_url)) = result {
-                        let estimated_bytes = estimate_json_bytes(payload);
-                        let ok_for_cache = target.response().ok_path.is_empty()
-                            || get_path_value(payload, &target.response().ok_path)
+                let source_schema = self.source_schema.clone();
+                let table_name = target.name().to_string();
+                let ok_path = target.response().ok_path.clone();
+                let result = self
+                    .cache
+                    .try_get_or_insert_with::<_, FetchSkipped>(key, async {
+                        tracing::trace!(
+                            source = %source_schema,
+                            table = %table_name,
+                            "http cache miss"
+                        );
+                        let result = execute_request(
+                            &self.http,
+                            self.request_timeout,
+                            OutgoingHttpRequest {
+                                auth: &self.auth,
+                                request_headers: &self.request_headers,
+                                request_authenticators: &self.request_authenticators,
+                                table_headers: &active_request.headers,
+                                table_name: target.name(),
+                                method: active_request.method,
+                                base_url: &base_url,
+                                url: &url,
+                                query_pairs: &query_pairs,
+                                body: body.as_ref(),
+                                response_format: target.response().format,
+                                source_schema: &self.source_schema,
+                                rate_limit: &self.rate_limit,
+                                render_context,
+                                allow_404_empty: target.response().allow_404_empty,
+                                link_header_require_results: pagination.link_header_require_results,
+                            },
+                        )
+                        .await
+                        .map_err(FetchSkipped::network_error)?;
+                        let Some((payload, next_url)) = result else {
+                            return Err(FetchSkipped::no_data());
+                        };
+                        let estimated_bytes = estimate_json_bytes(&payload);
+                        let ok_for_cache = ok_path.is_empty()
+                            || get_path_value(&payload, &ok_path)
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
                         if !ok_for_cache {
                             tracing::trace!(
-                                source = %self.source_schema,
-                                table = %target.name(),
+                                source = %source_schema,
+                                table = %table_name,
                                 "http cache entry skipped: ok_path=false"
                             );
-                        } else if estimated_bytes <= max_entry_bytes {
-                            self.cache
-                                .put(
-                                    key.clone(),
-                                    HttpCacheEntry {
-                                        payload: payload.clone(),
-                                        next_url: next_url.clone(),
-                                        ttl,
-                                        estimated_bytes,
-                                    },
-                                )
-                                .await;
-                        } else {
+                            return Err(FetchSkipped::not_cacheable(payload, next_url));
+                        }
+                        if estimated_bytes > max_entry_bytes {
                             tracing::trace!(
-                                source = %self.source_schema,
-                                table = %target.name(),
+                                source = %source_schema,
+                                table = %table_name,
                                 estimated_bytes,
                                 "http cache entry skipped: exceeds max_entry_bytes"
                             );
+                            return Err(FetchSkipped::not_cacheable(payload, next_url));
+                        }
+                        Ok(HttpCacheEntry {
+                            payload,
+                            next_url,
+                            ttl,
+                            estimated_bytes,
+                        })
+                    })
+                    .await;
+
+                match result {
+                    Ok((entry, is_fresh)) => {
+                        if !is_fresh {
+                            tracing::trace!(
+                                source = %self.source_schema,
+                                table = %target.name(),
+                                "http cache hit"
+                            );
+                        }
+                        Some((entry.payload, entry.next_url))
+                    }
+                    Err(arc) => {
+                        let skipped = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
+                        match skipped {
+                            FetchSkipped::NetworkError(err) => {
+                                return Err(unwrap_network_error(err));
+                            }
+                            FetchSkipped::NoData => None,
+                            FetchSkipped::NotCacheable { payload, next_url } => {
+                                Some((payload, next_url))
+                            }
                         }
                     }
-                    result
                 }
             } else {
                 execute_request(
@@ -1642,6 +1718,8 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
+    use std::sync::Arc;
+
     use super::{
         HttpSourceClient, OutgoingHttpRequest as TestOutgoingHttpRequest, PageState,
         apply_pagination_body_fields, apply_pagination_query_pairs, execute_request,
@@ -2246,6 +2324,7 @@ mod tests {
             &source_secrets,
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect_err("missing source-scoped credentials must fail");
 
@@ -2286,6 +2365,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect_err("missing table request path inputs must fail");
 
@@ -2330,6 +2410,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect_err("missing table request header inputs must fail");
 
@@ -2374,6 +2455,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect_err("missing table request query inputs must fail");
 
@@ -2419,6 +2501,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect_err("missing table request body inputs must fail");
 
@@ -2464,6 +2547,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect_err("missing request route inputs must fail");
 
@@ -2556,6 +2640,7 @@ mod tests {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &HashMap::new(),
+                None,
             )
             .expect_err(&format!(
                 "missing function request {name} input should fail"
@@ -2975,6 +3060,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &HashMap::new(),
+            None,
         )
         .expect("test client should build")
     }
@@ -3917,5 +4003,114 @@ mod tests {
             "second call should also fail — ok_path=false response was not cached"
         );
         // expect(2) verifies both calls hit the server (bad response not cached)
+    }
+
+    #[tokio::test]
+    async fn cache_preserves_original_datafusion_error_variant_when_uncontended() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/users"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .mount(&server)
+            .await;
+
+        let manifest = cached_users_manifest(&server.uri());
+        let client = build_test_client(&manifest);
+        let table = first_table(&manifest);
+        let filters = HashMap::new();
+
+        let err = fetch_table(&client, table, &filters, None)
+            .await
+            .expect_err("400 should fail");
+
+        let mut current: &dyn std::error::Error = &err;
+        let mut found_provider_error = false;
+        loop {
+            if current.downcast_ref::<ProviderQueryError>().is_some() {
+                found_provider_error = true;
+                break;
+            }
+            match current.source() {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        assert!(
+            found_provider_error,
+            "structured ProviderQueryError should be reachable via Error::source() chain; got: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "External error: demo.users API error: bad request"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_preserves_original_datafusion_error_under_concurrent_single_flight() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/users"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .mount(&server)
+            .await;
+
+        let manifest = cached_users_manifest(&server.uri());
+        let client = Arc::new(build_test_client(&manifest));
+        let table = first_table(&manifest);
+        let filters = HashMap::new();
+
+        let target = test_http_request_target(table);
+        let target = Arc::new(target);
+        let filters_a = filters.clone();
+        let filters_b = filters.clone();
+        let client_a = Arc::clone(&client);
+        let client_b = Arc::clone(&client);
+        let target_a = Arc::clone(&target);
+        let target_b = Arc::clone(&target);
+
+        let (res_a, res_b) = tokio::join!(
+            async move {
+                client_a
+                    .fetch(&target_a, &filters_a, &HashMap::new(), None)
+                    .await
+            },
+            async move {
+                client_b
+                    .fetch(&target_b, &filters_b, &HashMap::new(), None)
+                    .await
+            },
+        );
+
+        for err in [
+            res_a.expect_err("first concurrent call should fail"),
+            res_b.expect_err("second concurrent call should fail"),
+        ] {
+            let mut current: &dyn std::error::Error = &err;
+            let mut found_provider_error = false;
+            loop {
+                if current.downcast_ref::<ProviderQueryError>().is_some() {
+                    found_provider_error = true;
+                    break;
+                }
+                match current.source() {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
+            assert!(
+                found_provider_error,
+                "structured ProviderQueryError should still be reachable via Error::source() chain under single-flight contention; got: {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "External error: demo.users API error: bad request"
+            );
+        }
     }
 }

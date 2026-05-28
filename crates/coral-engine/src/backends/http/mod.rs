@@ -30,12 +30,13 @@ pub(crate) use client::HttpSourceClient;
 pub(crate) use error::ProviderQueryError;
 pub(crate) use provider::HttpSourceTableProvider;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct HttpCompiledSource {
     manifest: HttpSourceManifest,
     source_secrets: std::collections::BTreeMap<String, String>,
     source_variables: std::collections::BTreeMap<String, String>,
     request_authenticators: HashMap<String, Arc<dyn RequestAuthenticator>>,
+    http_cache_registry: Option<Arc<cache::HttpCacheRegistry>>,
 }
 
 pub(crate) fn compile_source(
@@ -43,12 +44,14 @@ pub(crate) fn compile_source(
     source_secrets: std::collections::BTreeMap<String, String>,
     source_variables: std::collections::BTreeMap<String, String>,
     request_authenticators: HashMap<String, Arc<dyn RequestAuthenticator>>,
+    http_cache_registry: Option<Arc<cache::HttpCacheRegistry>>,
 ) -> Box<dyn CompiledBackendSource> {
     Box::new(HttpCompiledSource {
         manifest,
         source_secrets,
         source_variables,
         request_authenticators,
+        http_cache_registry,
     })
 }
 
@@ -61,6 +64,7 @@ pub(crate) fn compile_manifest(
         request.source_secrets.clone(),
         request.source_variables.clone(),
         request.request_authenticators.clone(),
+        request.http_cache_registry.clone(),
     )
 }
 
@@ -75,11 +79,15 @@ impl CompiledBackendSource for HttpCompiledSource {
     }
 
     async fn register(&self, _ctx: &SessionContext) -> Result<BackendRegistration> {
+        let cache = self.http_cache_registry.as_ref().map(|registry| {
+            registry.get_or_create(&self.manifest.common.name, &self.manifest.common.version)
+        });
         let backend = HttpSourceClient::from_manifest(
             &self.manifest,
             &self.source_secrets,
             &self.source_variables,
             &self.request_authenticators,
+            cache,
         )?;
         let mut tables: HashMap<String, Arc<dyn TableProvider>> = HashMap::new();
         let mut table_infos = Vec::with_capacity(self.manifest.tables.len());

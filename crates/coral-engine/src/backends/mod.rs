@@ -92,6 +92,7 @@ pub(crate) fn compile_query_source(
     source: &QuerySource,
     runtime_context: &crate::QueryRuntimeContext,
     request_authenticators: &HashMap<String, Arc<dyn RequestAuthenticator>>,
+    http_cache_registry: Option<Arc<crate::backends::http::cache::HttpCacheRegistry>>,
 ) -> Result<Box<dyn CompiledBackendSource>, CoreError> {
     compile_validated_manifest(
         source.source_spec(),
@@ -100,6 +101,7 @@ pub(crate) fn compile_query_source(
             source_secrets: source.secrets().clone(),
             source_variables: source.variables().clone(),
             request_authenticators,
+            http_cache_registry,
         },
     )
 }
@@ -119,6 +121,7 @@ pub(crate) fn compile_source_manifest(
             source_secrets,
             source_variables,
             request_authenticators: &request_authenticators,
+            http_cache_registry: None,
         },
     )
 }
